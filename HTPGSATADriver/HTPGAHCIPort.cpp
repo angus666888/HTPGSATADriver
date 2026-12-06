@@ -302,7 +302,7 @@ void HTPGAHCIPort::stopPort(bool disablePhy) {
             disablePhyHardware();
         }
         fStarted = false;
-    } else if (disablePhy && !fEnabled) {
+    } else if (disablePhy) {
         disablePhyHardware();
     }
 
@@ -318,7 +318,7 @@ void HTPGAHCIPort::stopPort(bool disablePhy) {
         }
     }
 
-    fState = fEnabled ? kHTPGPortStateEmpty : kHTPGPortStateDisabled;
+    fState = (fEnabled && !disablePhy) ? kHTPGPortStateEmpty : kHTPGPortStateDisabled;
 }
 
 void HTPGAHCIPort::suspendPort() {
@@ -487,13 +487,21 @@ void HTPGAHCIPort::disablePhyHardware() {
     writeReg(AHCI_PxIE, 0);
     stopCommandEngine();
 
-    // Disable PHY interface (DET = 4) to eliminate idle power draw on unused ports
+    // Clear SUD, POD, ALPE, ASP, APSTE so PCH SATA PHY releases all power/clock requests
+    uint32_t cmd = readReg(AHCI_PxCMD);
+    cmd &= ~(AHCI_PxCMD_ST | AHCI_PxCMD_FRE | AHCI_PxCMD_SUD | AHCI_PxCMD_POD |
+             AHCI_PxCMD_ALPE | AHCI_PxCMD_ASP | AHCI_PxCMD_APSTE);
+    writeReg(AHCI_PxCMD, cmd);
+
+    // Put PHY completely offline (PxSCTL.DET = 4)
     uint32_t sctl = readReg(AHCI_PxSCTL);
     sctl = (sctl & ~AHCI_SCTL_DET_MASK) | AHCI_SCTL_DET_DISABLE;
     writeReg(AHCI_PxSCTL, sctl);
+    OSSynchronizeIO();
 
     writeReg(AHCI_PxSERR, 0xFFFFFFFFU);
     writeReg(AHCI_PxIS,   0xFFFFFFFFU);
+    OSSynchronizeIO();
 }
 
 bool HTPGAHCIPort::startCommandEngine() {

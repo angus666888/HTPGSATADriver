@@ -64,7 +64,9 @@ bool HTPGSATADriver::init(OSDictionary *dictionary) {
     fDevSlpEnabled      = true;
     fAspmEnabled        = true;
     fPcieCapOffset      = 0;
+    fPmCapOffset        = 0;
     fAspmActiveMode     = HTPG_ASPM_NOT_SUPPORTED;
+    fHardwareInD3       = false;
     fDebugLog           = false;
     fInterruptsEnabled  = false;
 
@@ -133,6 +135,12 @@ bool HTPGSATADriver::start(IOService *provider) {
     fPCIDevice->setMemoryEnable(true);
     fPCIDevice->setBusMasterEnable(true);
     fPCIDevice->enablePCIPowerManagement(kPCIPMCSPowerStateD3);
+    {
+        UInt8 pmOff = 0;
+        if (fPCIDevice->findPCICapability(kIOPCIPowerManagementCapability, &pmOff) != 0 && pmOff != 0) {
+            fPmCapOffset = pmOff;
+        }
+    }
     probeAndApplyASPM(fAspmEnabled);
 
     // Ensure Intel PCH SATA ports are not masked off in PCI Config 0x92 (PCS)
@@ -211,18 +219,24 @@ bool HTPGSATADriver::start(IOService *provider) {
         }
     }
 
+    // Enter hardware D3hot and latch fManualPowerOff BEFORE registerPowerDriver
+    // so the initial IOKit PM callback cannot race and wake the controller.
+    if (fDefaultPowerOff) {
+        fManualPowerOff    = true;
+        fPowerOn           = false;
+        fInterruptsEnabled = false;
+        disableAHCIHardware();
+        enterHardwareD3hot();
+    }
+
     // Register IOKit power management tree (supports S3 sleep & manual PCI D3hot)
     PMinit();
     provider->joinPMtree(this);
     registerPowerDriver(this, gPowerStates, kPowerStateCount);
 
     if (fDefaultPowerOff) {
-        fManualPowerOff    = true;
-        fPowerOn           = false;
-        fInterruptsEnabled = false;
-        disableAHCIHardware();
         changePowerStateTo(kPowerStateOff);
-        IOLog("HTPGSATA[%s]: DefaultPowerOff=true -> booted directly into PCI D3hot (0W)\n", fLocationName);
+        IOLog("HTPGSATA[%s]: DefaultPowerOff=true -> booted directly into hardware PCI D3hot (0W)\n", fLocationName);
     } else {
         writeHBA(AHCI_REG_IS, 0xFFFFFFFFU);
         writeHBA(AHCI_REG_GHC, readHBA(AHCI_REG_GHC) | AHCI_GHC_IE);
@@ -246,13 +260,13 @@ void HTPGSATADriver::stop(IOService *provider) {
         fInterruptsEnabled = false;
     }
 
-    if (fMMIOBase) {
+    if (fMMIOBase && !fHardwareInD3) {
         writeHBA(AHCI_REG_GHC, readHBA(AHCI_REG_GHC) & ~AHCI_GHC_IE);
     }
 
     for (uint32_t p = 0; p < HTPG_MAX_PORTS; ++p) {
         if (fPorts[p]) {
-            fPorts[p]->stopPort(true);
+            fPorts[p]->stopPort(!fHardwareInD3);
             OSSafeReleaseNULL(fPorts[p]);
         }
     }
@@ -443,6 +457,48 @@ void HTPGSATADriver::probeAndApplyASPM(bool enable) {
     fAspmActiveMode = static_cast<uint8_t>(readBack & HTPG_PCIE_LCTL_ASPM_MASK);
 }
 
+void HTPGSATADriver::enterHardwareD3hot() {
+    if (!fPCIDevice || fHardwareInD3) {
+        return;
+    }
+
+    // Save PCI BARs/command state before dropping link & power
+    fPCIDevice->saveDeviceState();
+
+    // Clear Bus Master and Memory Space decoding so PCH can gate SATA clocks
+    fPCIDevice->setBusMasterEnable(false);
+    fPCIDevice->setMemoryEnable(false);
+
+    // Program PCI Power Management Control/Status Register (PMCSR) to D3hot (bits [1:0] = 0b11)
+    if (fPmCapOffset != 0) {
+        uint16_t pmcsr = fPCIDevice->configRead16(fPmCapOffset + 4);
+        // Set PowerState = D3hot (3), clear PME_En (bit 8), W1C PME_Status (bit 15)
+        pmcsr = static_cast<uint16_t>((pmcsr & ~0x0103U) | 0x8003U);
+        fPCIDevice->configWrite16(fPmCapOffset + 4, pmcsr);
+    }
+
+    fHardwareInD3 = true;
+}
+
+void HTPGSATADriver::exitHardwareD3hot() {
+    if (!fPCIDevice || !fHardwareInD3) {
+        return;
+    }
+
+    // Program PMCSR back to D0 (bits [1:0] = 0b00) and honor PCI PM 10ms recovery delay
+    if (fPmCapOffset != 0) {
+        uint16_t pmcsr = fPCIDevice->configRead16(fPmCapOffset + 4);
+        pmcsr = static_cast<uint16_t>((pmcsr & ~0x0003U) | 0x8000U);
+        fPCIDevice->configWrite16(fPmCapOffset + 4, pmcsr);
+        IOSleep(15);
+    }
+
+    fPCIDevice->restoreDeviceState();
+    fPCIDevice->setMemoryEnable(true);
+    fPCIDevice->setBusMasterEnable(true);
+    fHardwareInD3 = false;
+}
+
 bool HTPGSATADriver::performBIOSHandoff() {
     const uint32_t cap2 = readHBA(AHCI_REG_CAP2);
     if ((cap2 & AHCI_CAP2_BOH) == 0) {
@@ -629,7 +685,10 @@ IOReturn HTPGSATADriver::gatedSetPowerState(OSObject *owner, void *arg0, void *,
                 }
             }
         }
-        IOLog("HTPGSATA[%s]: Entered PCI D3hot (Power Off%s)\n",
+        if (self->fManualPowerOff) {
+            self->enterHardwareD3hot();
+        }
+        IOLog("HTPGSATA[%s]: Entered hardware PCI D3hot (Power Off%s)\n",
               self->fLocationName, self->fManualPowerOff ? ", manual" : ", system sleep");
     } else {
         // Respect manual off across system wake
@@ -640,7 +699,8 @@ IOReturn HTPGSATADriver::gatedSetPowerState(OSObject *owner, void *arg0, void *,
             return kIOReturnSuccess;
         }
 
-        // Restore PCI registers & AHCI enable after D3hot / S3
+        // Restore PCI hardware from D3hot -> D0
+        self->exitHardwareD3hot();
         self->fPCIDevice->setMemoryEnable(true);
         self->fPCIDevice->setBusMasterEnable(true);
         self->probeAndApplyASPM(self->fAspmEnabled);
@@ -873,6 +933,18 @@ void HTPGSATADriver::updateIORegistryDiagnostics() {
     else if (fAspmActiveMode == 3) aspmStr = "L0s+L1";
     setProperty("HTPGASPM",              aspmStr);
     setProperty("HTPGDefaultPowerOff",   fDefaultPowerOff ? kOSBooleanTrue : kOSBooleanFalse);
+    if (fPCIDevice) {
+        const uint16_t pciCmd = fPCIDevice->configRead16(kIOPCIConfigCommand);
+        setProperty("HTPGPCICommand", static_cast<uint64_t>(pciCmd), 16);
+        if (fPmCapOffset != 0) {
+            const uint16_t pmcsr = fPCIDevice->configRead16(fPmCapOffset + 4);
+            const uint16_t dState = pmcsr & 0x0003U;
+            char pmStr[32];
+            snprintf(pmStr, sizeof(pmStr), "D%u%s (0x%04x)",
+                     dState, (dState == 3) ? "hot" : "", pmcsr);
+            setProperty("HTPGHardwarePMCSR", pmStr);
+        }
+    }
     setProperty("HTPGPortsImplemented",  static_cast<uint64_t>(fPortsImplemented), 32);
     setProperty("HTPGEnabledPortMask",   static_cast<uint64_t>(fEnabledPortMask),  32);
 
@@ -903,8 +975,9 @@ void HTPGSATADriver::updateIORegistryDiagnostics() {
                      (1U << p), spdStr, st.model,
                      (st.sectorCount * st.sectorSize) / (1024ULL * 1024ULL),
                      st.ncqDepth, st.hotPlugCount, st.crcErrorCount);
-        } else if (!st.enabled) {
-            snprintf(summary, sizeof(summary), "DISABLED (PHY Off) | MaskBit=0x%x", (1U << p));
+        } else if (!st.enabled || st.state == kHTPGPortStateDisabled) {
+            snprintf(summary, sizeof(summary), "DISABLED (PHY Off%s) | MaskBit=0x%x",
+                     fHardwareInD3 ? " / D3hot" : "", (1U << p));
         } else {
             snprintf(summary, sizeof(summary),
                      "EMPTY (Armed) | MaskBit=0x%x | DET=%u | HotPlugs=%u",

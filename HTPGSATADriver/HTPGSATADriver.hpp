@@ -82,6 +82,8 @@ private:
     void teardownInterrupts();
     void ensureIntelPCHPortsEnabled();
     void probeAndApplyASPM(bool enable);
+    void enterHardwareD3hot();
+    void exitHardwareD3hot();
 
     // Interrupt callbacks
     static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *source);
@@ -131,7 +133,9 @@ private:
     bool     fDevSlpEnabled;
     bool     fAspmEnabled;
     uint8_t  fPcieCapOffset;
+    uint8_t  fPmCapOffset;
     uint8_t  fAspmActiveMode;
+    bool     fHardwareInD3;
     bool     fDebugLog;
     bool     fInterruptsEnabled;
 
